@@ -26,6 +26,7 @@ from pypdf import PdfReader
 from fakecheck import (
     analyze_image,
     analyze_pdf,
+    build_forensic_dossier,
     compare_pdf_revisions,
     compute_hashes,
     detect_file_type,
@@ -34,6 +35,7 @@ from fakecheck import (
     generate_pdf_report,
     render_pdf_page,
     run_ela,
+    run_opencode_forensic_analysis,
 )
 
 # Каталог проекта и демонстрационного набора.
@@ -42,7 +44,21 @@ DEMO_DIR = PROJECT_ROOT / "demo_data"
 DEFAULT_DEMO_FILE = "02_receipt_forged_incremental.pdf"
 
 # Поддерживаемые расширения для загрузки и демонстрационного набора.
-SUPPORTED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png"}
+SUPPORTED_EXTENSIONS = {
+    ".pdf",
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".tiff",
+    ".tif",
+}
+
+# Растровые типы, которые разбирает ``analyze_image``.
+IMAGE_FILE_TYPES = {"jpeg", "png", "webp", "tiff"}
+
+# Расширения, предлагаемые в загрузчике Streamlit.
+UPLOAD_EXTENSIONS = ["pdf", "jpg", "jpeg", "png", "webp", "tiff", "tif"]
 
 # Тексты статусного баннера для трёх уровней риска.
 STATUS_TITLES = {
@@ -91,6 +107,15 @@ LOCAL_NOTE = """
   <b>Локальная обработка</b><br>
   Файлы обрабатываются локально и не передаются во внешние сети.
   Приложение не сохраняет загруженные документы на диск.
+</div>
+"""
+
+# Информация об авторах проекта в боковой панели.
+AUTHORS_NOTE = """
+<div class="fc-sidebar-block">
+  <b>Авторы проекта</b><br>
+  Rakhat Begimbetov<br>
+  Oteu Islam
 </div>
 """
 
@@ -442,15 +467,15 @@ def _preview_pdf(pdf_bytes: bytes, page_index: int = 0) -> Image.Image | None:
 
 
 @st.cache_data(show_spinner=False)
-def _cached_pdf_analysis(data: bytes, filename: str) -> dict:
-    """Кэшировать разбор PDF между перерисовками интерфейса."""
-    return analyze_pdf(data, filename)
+def _cached_pdf_analysis(data: bytes, filename: str, run_ai: bool = False) -> dict:
+    """Кэшировать глубокий разбор PDF между перерисовками интерфейса."""
+    return analyze_pdf(data, filename, deep=True, run_ai=bool(run_ai))
 
 
 @st.cache_data(show_spinner=False)
-def _cached_image_analysis(data: bytes, filename: str) -> dict:
-    """Кэшировать разбор изображения между перерисовками интерфейса."""
-    return analyze_image(data, filename)
+def _cached_image_analysis(data: bytes, filename: str, run_ai: bool = False) -> dict:
+    """Кэшировать разбор изображения (включая ИИ-детекторы) по настройкам."""
+    return analyze_image(data, filename, run_ai=bool(run_ai))
 
 
 @st.cache_data(show_spinner=False)
@@ -473,12 +498,25 @@ def _cached_compare(rev1_bytes: bytes, rev2_bytes: bytes, page_index: int) -> di
     return compare_pdf_revisions(rev1_bytes, rev2_bytes, page_index=page_index)
 
 
+# Ключи с бинарными артефактами, которые не должны попадать в JSON.
+_BINARY_ARTIFACT_KEYS = {
+    "raw_bytes",
+    "ela_image",
+    "noise_image",
+    "ghost_image",
+    "copy_move_image",
+    "heatmap_image",
+    "thumbnail_image",
+}
+
+
 def _json_safe(value: object, key: str = "") -> object:
     """Привести результат анализа к сериализуемому JSON без бинарных данных.
 
-    Ключи ``raw_bytes`` и ``ela_image`` пропускаются полностью: первый
-    содержит байты исходного PDF, второй — объект Pillow. Остальные
-    нестандартные значения преобразуются в строки.
+    Полностью пропускаются байты исходного PDF и объекты Pillow, в том
+    числе внутри ``embedded_images``, ``metadata["thumbnail_check"]`` и
+    ``ai_analysis["trufor"]``. Это гарантирует, что ``json.dumps`` никогда
+    не получит ``raw_bytes`` или изображение.
     """
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
@@ -486,7 +524,7 @@ def _json_safe(value: object, key: str = "") -> object:
         result: dict[str, object] = {}
         for item_key, item_value in value.items():
             name = str(item_key)
-            if name in {"raw_bytes", "ela_image"}:
+            if name in _BINARY_ARTIFACT_KEYS:
                 continue
             result[name] = _json_safe(item_value, name)
         return result
@@ -519,10 +557,10 @@ def _safe_stem(filename: str) -> str:
     return cleaned[:60] or "document"
 
 
-def _render_sidebar() -> tuple[str | None, bytes | None, str | None]:
-    """Нарисовать боковую панель и вернуть выбранный файл.
+def _render_sidebar() -> tuple[str | None, bytes | None, str | None, dict]:
+    """Нарисовать боковую панель и вернуть выбранный файл и настройки.
 
-    Возвращает кортеж ``(имя_файла, байты, сообщение_об_ошибке)``.
+    Возвращает кортеж ``(имя_файла, байты, сообщение_об_ошибке, настройки)``.
     Если файл ещё не выбран, имя и байты равны ``None``.
     """
     with st.sidebar:
@@ -570,8 +608,11 @@ def _render_sidebar() -> tuple[str | None, bytes | None, str | None]:
         else:
             uploaded = st.file_uploader(
                 "Выберите файл",
-                type=["pdf", "jpg", "jpeg", "png"],
-                help="Поддерживаются PDF, JPEG и PNG. Размер файла ограничен настройками Streamlit.",
+                type=UPLOAD_EXTENSIONS,
+                help=(
+                    "Поддерживаются PDF, JPEG, PNG, WebP и TIFF. "
+                    "Размер файла ограничен настройками Streamlit."
+                ),
             )
             if uploaded is not None:
                 filename = uploaded.name
@@ -580,10 +621,45 @@ def _render_sidebar() -> tuple[str | None, bytes | None, str | None]:
                 except Exception as exc:
                     error = f"Не удалось прочитать загруженный файл: {exc}"
 
+        st.markdown("---")
+        st.markdown("**Настройки ИИ и глубокого анализа**")
+        run_ai_detector = st.checkbox(
+            "Локальный нейросетевой детектор правок и ИИ-генерации",
+            value=True,
+            help=(
+                "Запускать локальные нейросетевые модели для поиска правок "
+                "и признаков ИИ-генерации на изображениях и картинках из PDF."
+            ),
+        )
+        auto_run_llm = st.checkbox(
+            "Автоматически запускать ИИ-аналитик",
+            value=False,
+            help=(
+                "Автоматически отправлять криминалистическое досье "
+                "ИИ-аналитику при открытии файла. Без этой галочки анализ "
+                "запускается вручную на отдельной вкладке."
+            ),
+        )
+        hide_pdf_text = st.checkbox(
+            "Скрывать текст PDF при отправке в ИИ (режим приватности)",
+            value=False,
+            help=(
+                "Не передавать извлечённый текстовый слой PDF в ИИ. "
+                "Структурные и мета-признаки при этом сохраняются."
+            ),
+        )
+
         st.markdown(STANDARDS_NOTE, unsafe_allow_html=True)
         st.markdown(LOCAL_NOTE, unsafe_allow_html=True)
+        st.markdown(AUTHORS_NOTE, unsafe_allow_html=True)
 
-    return filename, data, error
+        settings = {
+            "run_ai_detector": bool(run_ai_detector),
+            "auto_run_llm": bool(auto_run_llm),
+            "hide_pdf_text": bool(hide_pdf_text),
+        }
+
+    return filename, data, error, settings
 
 
 def _render_header() -> None:
@@ -603,7 +679,7 @@ def _render_header() -> None:
 
 
 def _analyze_file(
-    data: bytes, filename: str
+    data: bytes, filename: str, run_ai: bool = False
 ) -> tuple[str, dict | None, object | None, str | None]:
     """Выполнить анализ поддерживаемого файла и вернуть его результат.
 
@@ -615,21 +691,21 @@ def _analyze_file(
 
     if kind == "pdf":
         try:
-            analysis = _cached_pdf_analysis(data, filename)
+            analysis = _cached_pdf_analysis(data, filename, bool(run_ai))
             return "pdf", analysis, evaluate_pdf_risk(analysis), None
         except Exception as exc:
             return "pdf", None, None, f"Не удалось разобрать PDF: {exc}"
 
-    if kind in {"jpeg", "png"}:
+    if kind in IMAGE_FILE_TYPES:
         try:
-            analysis = _cached_image_analysis(data, filename)
+            analysis = _cached_image_analysis(data, filename, bool(run_ai))
             return "image", analysis, evaluate_image_risk(analysis), None
         except Exception as exc:
             return "image", None, None, f"Не удалось разобрать изображение: {exc}"
 
     return "unsupported", None, None, (
         "Тип файла не поддерживается или сигнатура повреждена. "
-        "Допустимы PDF, JPEG и PNG."
+        "Допустимы PDF, JPEG, PNG, WebP и TIFF."
     )
 
 
@@ -740,8 +816,12 @@ def _render_finding_card(finding: object) -> None:
     )
 
 
-def _render_tab_conclusion(analysis: dict, assessment: object) -> None:
-    """Вкладка 1: перечень индикаторов, PDF-протокол и дисклеймер."""
+def _render_tab_conclusion(
+    analysis: dict,
+    assessment: object,
+    llm_result: object | None = None,
+) -> None:
+    """Вкладка 1: перечень индикаторов, краткий ИИ-итог, протокол и дисклеймер."""
     st.subheader("Экспертное заключение")
 
     verdict = str(getattr(assessment, "verdict", ""))
@@ -769,9 +849,41 @@ def _render_tab_conclusion(analysis: dict, assessment: object) -> None:
             unsafe_allow_html=True,
         )
 
+    if llm_result is not None and getattr(llm_result, "ok", False):
+        report_text = str(getattr(llm_result, "markdown_report", "") or "").strip()
+        if report_text:
+            excerpt = report_text
+            if len(excerpt) > 1200:
+                excerpt = excerpt[:1200].rstrip() + "…"
+            excerpt_html = _esc(excerpt).replace("\n", "<br>")
+            st.markdown("**Краткий итог ИИ-аналитика**")
+            st.markdown(
+                '<div class="note-box">'
+                f"{excerpt_html}<br><br>"
+                "<b>Полный отчёт и досье — на вкладке "
+                "«Полный ИИ-анализ».</b>"
+                "</div>",
+                unsafe_allow_html=True,
+            )
+            st.write("")
+    elif llm_result is not None and getattr(llm_result, "error", None):
+        st.caption(
+            "ИИ-анализ выполнялся, но завершился ошибкой: "
+            f"{getattr(llm_result, 'error', '')}"
+        )
+
     st.write("")
+    llm_report_text = (
+        str(getattr(llm_result, "markdown_report", "") or "")
+        if llm_result is not None and getattr(llm_result, "ok", False)
+        else None
+    )
     try:
-        report_bytes = generate_pdf_report(analysis, assessment)
+        report_bytes = generate_pdf_report(
+            analysis,
+            assessment,
+            llm_report=llm_report_text,
+        )
     except Exception as exc:
         st.error(f"Не удалось сформировать PDF-протокол: {exc}")
     else:
@@ -1141,10 +1253,14 @@ def _render_fonts_table(revisions: list[dict]) -> None:
 
 
 def _render_tab_technical(
-    kind: str, analysis: dict, assessment: object, filename: str
+    kind: str,
+    analysis: dict,
+    assessment: object,
+    filename: str,
+    llm_result: object | None = None,
 ) -> None:
-    """Вкладка 4: полные хеши, структура и технический JSON-отчёт."""
-    st.subheader("Технические метаданные и хеш-суммы")
+    """Вкладка 5: полные хеши, структура и технический JSON-отчёт."""
+    st.subheader("Технические метаданные и JSON")
 
     hashes = analysis.get("hashes") or {}
     type_info = analysis.get("file_type") or {}
@@ -1240,6 +1356,18 @@ def _render_tab_technical(
         "analysis": _json_safe(analysis),
         "assessment": _json_safe(asdict(assessment)),
     }
+    if llm_result is not None:
+        try:
+            llm_payload = _json_safe(asdict(llm_result))
+            if isinstance(llm_payload, dict):
+                llm_payload.pop("model", None)
+                llm_payload.pop("session_id", None)
+            payload["llm_analysis"] = llm_payload
+        except Exception:
+            payload["llm_analysis"] = {
+                "ok": bool(getattr(llm_result, "ok", False)),
+                "error": str(getattr(llm_result, "error", "") or ""),
+            }
     json_bytes = json.dumps(
         payload,
         ensure_ascii=False,
@@ -1255,6 +1383,977 @@ def _render_tab_technical(
         mime="application/json",
         key="download_json_report",
     )
+
+
+# ---------------------------------------------------------------------------
+# Вкладка полного ИИ-анализа
+# ---------------------------------------------------------------------------
+
+
+def _latest_llm_result(sha256: str) -> object | None:
+    """Вернуть последний сохранённый результат ИИ для указанного файла."""
+    cache = st.session_state.get("llm_cache") or {}
+    latest: object | None = None
+    for key, entry in cache.items():
+        if not isinstance(key, tuple) or not key:
+            continue
+        if key[0] != sha256:
+            continue
+        result = entry.get("result") if isinstance(entry, dict) else entry
+        if result is not None:
+            latest = result
+    return latest
+
+
+def _render_usage(result: object) -> None:
+    """Показать длительность, модель и статистику токенов ИИ-анализа."""
+    usage = getattr(result, "usage", None) or {}
+    try:
+        duration = float(getattr(result, "duration_sec", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        duration = 0.0
+
+    columns = st.columns(4)
+    with columns[0]:
+        st.metric("Длительность", f"{duration:.1f} с")
+    with columns[1]:
+        st.metric("Режим", "ИИ-аналитик")
+    with columns[2]:
+        st.metric(
+            "Токены вход / выход",
+            f"{usage.get('input', 0)} / {usage.get('output', 0)}",
+        )
+    with columns[3]:
+        st.metric(
+            "Статус",
+            "Готово" if getattr(result, "ok", False) else "Ошибка",
+        )
+    with st.expander("Статистика токенов (JSON)"):
+        st.json(usage)
+
+
+def _render_tab_ai(
+    kind: str,
+    analysis: dict,
+    assessment: object,
+    sha256: str,
+    settings: dict,
+) -> object | None:
+    """Вкладка 2: полный ИИ-анализ для PDF и картинок."""
+    st.subheader("Полный ИИ-анализ")
+    st.caption(
+        "Работает и для изображений, и для любого PDF-документа. "
+        "Досье собирается локально и передаётся ИИ-аналитику в режиме "
+        "только для чтения; исходный файл ему недоступен."
+    )
+
+    include_text_excerpt = not bool(settings.get("hide_pdf_text"))
+    run_ai = bool(settings.get("run_ai_detector"))
+    cache = st.session_state.setdefault("llm_cache", {})
+    cache_key = (sha256, include_text_excerpt, run_ai)
+    entry = cache.get(cache_key)
+
+    clicked = st.button(
+        "Запустить полный ИИ-анализ",
+        type="primary",
+        use_container_width=True,
+        key="run_full_llm_analysis",
+    )
+
+    auto_run = bool(settings.get("auto_run_llm"))
+    if clicked or (auto_run and entry is None):
+        with st.spinner(
+            "ИИ-аналитик изучает криминалистическое досье…"
+        ):
+            result = run_opencode_forensic_analysis(
+                kind,
+                analysis,
+                assessment,
+                include_text_excerpt=include_text_excerpt,
+            )
+        cache[cache_key] = {"result": result, "kind": kind}
+        st.rerun()
+
+    entry = cache.get(cache_key)
+    if entry is None:
+        st.info(
+            "Нажмите кнопку выше, чтобы получить экспертное заключение ИИ. "
+            "Результат кэшируется для этого файла и настроек."
+        )
+        return None
+
+    result = entry.get("result") if isinstance(entry, dict) else entry
+    if not getattr(result, "ok", False):
+        st.error(
+            "ИИ-анализ не завершён: "
+            + str(getattr(result, "error", "неизвестная ошибка"))
+        )
+        report_text = str(getattr(result, "markdown_report", "") or "").strip()
+        if report_text:
+            st.markdown(report_text)
+        _render_usage(result)
+        return result
+
+    st.success("Экспертное заключение получено.")
+    st.markdown(str(getattr(result, "markdown_report", "") or ""))
+    _render_usage(result)
+
+    with st.expander("Криминалистическое досье (JSON)"):
+        try:
+            dossier = build_forensic_dossier(
+                kind,
+                analysis,
+                assessment,
+                include_text_excerpt=include_text_excerpt,
+            )
+            st.json(dossier)
+        except Exception as exc:
+            st.warning(f"Не удалось построить досье: {exc}")
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Вкладка углублённого анализа PDF
+# ---------------------------------------------------------------------------
+
+
+def _render_tab_pdf_analysis(kind: str, analysis: dict) -> None:
+    """Вкладка 3: ревизии, XMP, whiteout, подписи и встроенные изображения."""
+    st.subheader("Анализ PDF (ревизии, XMP, структура)")
+
+    if kind != "pdf":
+        st.info(
+            "Вкладка предназначена для PDF-документов. Для изображения "
+            "используйте вкладку «Криминалистика изображений и ИИ-карты»."
+        )
+        return
+
+    deep = analysis.get("deep_analysis") or {}
+    revisions = list(analysis.get("revisions") or [])
+    st.caption(
+        "Каждая ревизия — это состояние файла до очередного маркера %%EOF. "
+        "Инкрементальное сохранение оставляет предыдущие версии внутри файла."
+    )
+
+    if not revisions:
+        st.warning(
+            "Ревизии не извлечены: структура PDF повреждена или нестандартна. "
+            "Углублённые проверки ниже могли выполниться частично."
+        )
+    else:
+        _render_revision_table(revisions)
+        if len(revisions) < 2:
+            st.write("")
+            _render_single_revision(revisions[0])
+        else:
+            st.write("")
+            difference = (analysis.get("indicators") or {}).get(
+                "text_changed_across_revisions"
+            )
+            if difference:
+                _render_text_diff(difference)
+            else:
+                st.markdown(
+                    '<div class="note-box">'
+                    "Текстовый слой первой и последней ревизии совпадает. "
+                    "Визуальные изменения всё равно могут присутствовать: "
+                    "например, при перекрытии содержимого графическими элементами."
+                    "</div>",
+                    unsafe_allow_html=True,
+                )
+            st.write("")
+            _render_visual_comparison(revisions)
+
+    st.write("")
+    st.markdown("**XMP vs /Info и история редактирования**")
+    info_metadata = deep.get("info_metadata") or {}
+    xmp_metadata = deep.get("xmp_metadata") or {}
+    comparison_rows = []
+    for label, info_key, xmp_key in (
+        ("Producer", "Producer", "pdf:Producer"),
+        ("Creator / CreatorTool", "Creator", "xmp:CreatorTool"),
+        ("CreationDate", "CreationDate", "xmp:CreateDate"),
+        ("ModDate / ModifyDate", "ModDate", "xmp:ModifyDate"),
+    ):
+        comparison_rows.append(
+            {
+                "Поле": label,
+                "/Info": str(info_metadata.get(info_key) or "—"),
+                "XMP": str(xmp_metadata.get(xmp_key) or "—"),
+            }
+        )
+    st.dataframe(comparison_rows, hide_index=True, width="stretch")
+
+    mismatches = deep.get("xmp_info_mismatch") or []
+    if mismatches:
+        st.error("Обнаружены расхождения XMP и /Info")
+        st.dataframe(
+            [
+                {
+                    "Поле": str(item.get("field") or ""),
+                    "/Info": str(item.get("info") or ""),
+                    "XMP": str(item.get("xmp") or ""),
+                    "Причина": str(item.get("reason") or ""),
+                }
+                for item in mismatches
+                if isinstance(item, dict)
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+    else:
+        st.caption("Расхождений XMP и /Info не обнаружено.")
+
+    xmp_history = deep.get("xmp_history") or []
+    if xmp_history:
+        st.markdown("**История XMP (xmpMM:History)**")
+        st.dataframe(
+            [
+                {
+                    "action": str(item.get("action") or ""),
+                    "softwareAgent": str(item.get("softwareAgent") or ""),
+                    "when": str(item.get("when") or ""),
+                    "changed": str(item.get("changed") or ""),
+                }
+                for item in xmp_history
+                if isinstance(item, dict)
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+    else:
+        st.caption("История XMP отсутствует.")
+
+    st.write("")
+    st.markdown("**Перекрытия текста (whiteout) и скрытый текст**")
+    whiteouts = deep.get("whiteout_overlays") or []
+    if whiteouts:
+        st.dataframe(
+            [
+                {
+                    "Страница": item.get("page"),
+                    "Область": ", ".join(str(value) for value in (item.get("rect") or [])),
+                    "Перекрытый текст": str(item.get("covered_text") or ""),
+                    "Доля площади": item.get("area_ratio"),
+                    "Заливка": ", ".join(
+                        str(value) for value in (item.get("fill") or [])
+                    ),
+                }
+                for item in whiteouts
+                if isinstance(item, dict)
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+    else:
+        st.caption("Перекрытий текста не обнаружено.")
+
+    hidden_text = deep.get("hidden_text") or []
+    if hidden_text:
+        st.dataframe(
+            [
+                {
+                    "Страница": item.get("page"),
+                    "Текст": str(item.get("text") or ""),
+                    "Причина": str(item.get("reason") or ""),
+                    "bbox": ", ".join(
+                        str(value) for value in (item.get("bbox") or [])
+                    ),
+                }
+                for item in hidden_text
+                if isinstance(item, dict)
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+    else:
+        st.caption("Скрытый текст не обнаружен.")
+
+    st.write("")
+    st.markdown("**Цифровые подписи и ByteRange**")
+    signature_container = deep.get("digital_signatures")
+    if isinstance(signature_container, dict):
+        signature_list = signature_container.get("signatures") or []
+        post_signature = signature_container.get("post_signature_modification")
+    else:
+        try:
+            signature_list = list(signature_container or [])
+        except TypeError:
+            signature_list = []
+        post_signature = deep.get("post_signature_modification")
+    if signature_list:
+        st.dataframe(
+            [
+                {
+                    "Имя": str(item.get("name") or ""),
+                    "Дата": str(item.get("date") or ""),
+                    "Причина": str(item.get("reason") or ""),
+                    "SubFilter": str(item.get("subfilter") or ""),
+                    "ByteRange": ", ".join(
+                        str(value) for value in (item.get("byte_range") or [])
+                    ),
+                    "Покрывает весь файл": (
+                        "да" if item.get("covers_whole_file") else "нет"
+                    ),
+                }
+                for item in signature_list
+                if isinstance(item, dict)
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+    else:
+        st.caption("Цифровые подписи не обнаружены.")
+    st.metric(
+        "Модификация после подписания",
+        "да" if post_signature else "нет",
+    )
+
+    st.write("")
+    st.markdown("**Аннотации и активные элементы безопасности (pdfid)**")
+    annotations = deep.get("annotations") or []
+    if annotations:
+        st.dataframe(
+            [
+                {
+                    "Страница": item.get("page"),
+                    "Тип": str(item.get("type") or ""),
+                    "Автор": str(item.get("author") or ""),
+                    "Содержимое": str(item.get("content") or ""),
+                    "Дата": str(item.get("mod_date") or ""),
+                }
+                for item in annotations
+                if isinstance(item, dict)
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+    else:
+        st.caption("Подозрительных аннотаций не обнаружено.")
+
+    active_elements = deep.get("active_elements") or {}
+    if active_elements:
+        st.dataframe(
+            [
+                {"Элемент": str(key), "Вхождений": value}
+                for key, value in active_elements.items()
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+    else:
+        st.caption("Сведения об активных элементах отсутствуют.")
+
+    ocg_layers = deep.get("ocg_layers") or []
+    if ocg_layers:
+        st.markdown("**Необязательные слои (OCG)**")
+        st.dataframe(
+            [
+                {
+                    "xref": item.get("xref"),
+                    "Название": str(item.get("name") or ""),
+                    "Включён": "да" if item.get("on") else "нет",
+                    "usage": str(item.get("usage") or ""),
+                }
+                for item in ocg_layers
+                if isinstance(item, dict)
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+
+    st.write("")
+    st.markdown("**Встроенные изображения и страницы-сканы**")
+    embedded_images = deep.get("embedded_images") or []
+    embedded_summary = deep.get("embedded_tampering_summary") or {}
+    if embedded_summary:
+        st.caption(
+            f"Проанализировано: {embedded_summary.get('total_analyzed', 0)} · "
+            f"подозрительных: {embedded_summary.get('tampered_count', 0)} · "
+            f"максимальный балл: {embedded_summary.get('max_risk_score', 0)} из 100"
+        )
+    if embedded_images:
+        st.dataframe(
+            [
+                {
+                    "ID": str(item.get("id") or ""),
+                    "Файл": str(item.get("filename") or ""),
+                    "Страница": item.get("page"),
+                    "Источник": str(item.get("source") or ""),
+                    "Размер": f"{item.get('width')}x{item.get('height')}",
+                    "SHA-256": str(item.get("sha256") or "")[:16],
+                    "Риск": item.get("risk_score"),
+                    "Уровень": str(item.get("verdict_level") or ""),
+                    "Индикаторы": ", ".join(item.get("findings_summary") or []),
+                }
+                for item in embedded_images
+                if isinstance(item, dict)
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+    else:
+        st.caption("Встроенные изображения и страницы-сканы не извлечены.")
+
+
+# ---------------------------------------------------------------------------
+# Вкладка криминалистики изображений
+# ---------------------------------------------------------------------------
+
+
+def _embedded_image_bytes(pdf_data: bytes, item: dict) -> bytes | None:
+    """Извлечь байты встроенного изображения или отрендерить страницу-скан."""
+    try:
+        source = str(item.get("source") or "")
+        if source == "rendered_page":
+            page_number = int(item.get("page") or 1)
+            image = render_pdf_page(
+                pdf_data,
+                page_index=max(0, page_number - 1),
+                scale=2.0,
+            )
+            buffer = io.BytesIO()
+            image.save(buffer, format="PNG")
+            return buffer.getvalue()
+
+        xref = item.get("xref")
+        if xref is None:
+            return None
+
+        import fitz  # PyMuPDF
+
+        document = fitz.open(stream=pdf_data, filetype="pdf")
+        try:
+            extracted = document.extract_image(int(xref))
+            image_bytes = (
+                extracted.get("image") if isinstance(extracted, dict) else None
+            )
+            if isinstance(image_bytes, (bytes, bytearray)) and image_bytes:
+                return bytes(image_bytes)
+        finally:
+            document.close()
+    except Exception:
+        return None
+    return None
+
+
+def _format_number(value: object, digits: int = 4) -> str:
+    """Отформатировать число для таблиц или вернуть «н/д»."""
+    try:
+        if value is None:
+            return "н/д"
+        return f"{float(value):.{digits}f}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _render_image_metadata_tables(analysis: dict) -> None:
+    """Показать EXIF, XMP/History, IPTC, ICC, PNG, DQT и C2PA изображения."""
+    metadata = analysis.get("metadata") or {}
+    exif = analysis.get("exif") or {}
+
+    st.markdown("**EXIF-теги**")
+    tags = exif.get("tags") or {}
+    if tags:
+        st.dataframe(
+            [{"Тег": str(key), "Значение": str(value)} for key, value in tags.items()],
+            hide_index=True,
+            width="stretch",
+        )
+    else:
+        st.caption("EXIF-теги не обнаружены.")
+
+    st.markdown("**XMP / History**")
+    xmp = metadata.get("xmp") or {}
+    st.dataframe(
+        [
+            {"Поле": "present", "Значение": "да" if xmp.get("present") else "нет"},
+            {"Поле": "CreatorTool", "Значение": str(xmp.get("creator_tool") or "—")},
+            {"Поле": "CreateDate", "Значение": str(xmp.get("create_date") or "—")},
+            {"Поле": "ModifyDate", "Значение": str(xmp.get("modify_date") or "—")},
+            {"Поле": "MetadataDate", "Значение": str(xmp.get("metadata_date") or "—")},
+            {"Поле": "DocumentID", "Значение": str(xmp.get("document_id") or "—")},
+            {"Поле": "InstanceID", "Значение": str(xmp.get("instance_id") or "—")},
+            {
+                "Поле": "Редакторы",
+                "Значение": ", ".join(xmp.get("detected_editors") or []) or "—",
+            },
+            {
+                "Поле": "AI-маркеры",
+                "Значение": ", ".join(xmp.get("ai_markers") or []) or "—",
+            },
+        ],
+        hide_index=True,
+        width="stretch",
+    )
+    history = xmp.get("history") or []
+    if history:
+        st.caption(f"Событий истории XMP: {len(history)}")
+        st.dataframe(
+            [
+                {
+                    "action": str(item.get("action") or ""),
+                    "softwareAgent": str(item.get("software_agent") or ""),
+                    "when": str(item.get("when") or ""),
+                    "changed": str(item.get("changed") or ""),
+                }
+                for item in history
+                if isinstance(item, dict)
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+
+    st.markdown("**IPTC**")
+    iptc = metadata.get("iptc") or {}
+    if iptc.get("available"):
+        st.dataframe(
+            [
+                {"Тег": str(key), "Значение": str(value)}
+                for key, value in (iptc.get("tags") or {}).items()
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+    else:
+        st.caption("IPTC не обнаружен.")
+
+    st.markdown("**ICC-профиль**")
+    icc = metadata.get("icc") or {}
+    st.dataframe(
+        [
+            {
+                "Поле": "present",
+                "Значение": "да" if icc.get("present") else "нет",
+            },
+            {"Поле": "description", "Значение": str(icc.get("description") or "—")},
+            {
+                "Поле": "suspicious_profile",
+                "Значение": "да" if icc.get("suspicious_profile") else "нет",
+            },
+        ],
+        hide_index=True,
+        width="stretch",
+    )
+
+    st.markdown("**PNG-чанки**")
+    png_chunks = metadata.get("png_chunks") or {}
+    if png_chunks.get("present"):
+        st.dataframe(
+            [
+                {
+                    "Ключ": str(key),
+                    "Значение": str(value),
+                }
+                for key, value in (png_chunks.get("text") or {}).items()
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+        st.caption(
+            "Редакторы: "
+            + (", ".join(png_chunks.get("detected_editors") or []) or "—")
+            + " · AI-маркеры: "
+            + (", ".join(png_chunks.get("ai_markers") or []) or "—")
+        )
+    else:
+        st.caption("Текстовые чанки PNG не обнаружены.")
+
+    st.markdown("**JPEG DQT (таблицы квантования)**")
+    jpeg_dqt = metadata.get("jpeg_dqt") or {}
+    if jpeg_dqt.get("available"):
+        st.caption(
+            f"Таблиц: {jpeg_dqt.get('table_count')} · "
+            f"оценка качества: {jpeg_dqt.get('estimated_quality')} · "
+            f"отпечаток: {jpeg_dqt.get('fingerprint')} · "
+            f"нестандартные: {'да' if jpeg_dqt.get('non_standard') else 'нет'}"
+        )
+        per_table = jpeg_dqt.get("per_table") or []
+        if per_table:
+            st.dataframe(
+                [
+                    {
+                        "table_id": item.get("table_id"),
+                        "quality": item.get("quality"),
+                        "kind": item.get("kind"),
+                        "mean_abs_error": item.get("mean_abs_error"),
+                        "non_standard": item.get("non_standard"),
+                    }
+                    for item in per_table
+                    if isinstance(item, dict)
+                ],
+                hide_index=True,
+                width="stretch",
+            )
+    else:
+        st.caption("Таблицы квантования JPEG недоступны.")
+
+    st.markdown("**C2PA**")
+    c2pa = metadata.get("c2pa") or {}
+    st.dataframe(
+        [
+            {
+                "Поле": "available",
+                "Значение": "да" if c2pa.get("available") else "нет",
+            },
+            {
+                "Поле": "has_manifest",
+                "Значение": "да" if c2pa.get("has_manifest") else "нет",
+            },
+            {
+                "Поле": "claim_generator",
+                "Значение": str(c2pa.get("claim_generator") or "—"),
+            },
+            {
+                "Поле": "ai_generated",
+                "Значение": "да" if c2pa.get("ai_generated") else "нет",
+            },
+        ],
+        hide_index=True,
+        width="stretch",
+    )
+
+
+def _render_image_dashboard(
+    data: bytes | None,
+    analysis: dict,
+    label: str | None = None,
+) -> None:
+    """Показать полный визуальный и ИИ-дашборд для одного изображения."""
+    if label:
+        st.markdown(f"**Объект: {label}**")
+    widget_suffix = (label or "main").replace(" ", "_")
+
+    image_info = analysis.get("image_info") or {}
+    st.caption(
+        f"Формат: {image_info.get('format') or '—'} · "
+        f"{image_info.get('width') or 0}×{image_info.get('height') or 0} · "
+        f"режим: {image_info.get('mode') or '—'}"
+    )
+
+    original_image: Image.Image | None = None
+    if data:
+        controls = st.columns(2)
+        with controls[0]:
+            quality = st.slider(
+                "JPEG quality",
+                min_value=60,
+                max_value=98,
+                value=90,
+                key=f"ela_quality_{widget_suffix}",
+                help="Качество повторного сжатия для карты ELA.",
+            )
+        with controls[1]:
+            brightness_scale = st.slider(
+                "Усиление яркости",
+                min_value=5,
+                max_value=40,
+                value=18,
+                key=f"ela_scale_{widget_suffix}",
+                help="Коэффициент усиления ошибки для наглядности.",
+            )
+        try:
+            ela_image, ela_stats = _cached_ela(
+                data, int(quality), int(brightness_scale)
+            )
+            original_image = _cached_open_image(data)
+        except Exception as exc:
+            st.warning(f"Не удалось пересчитать ELA: {exc}")
+            ela_image = analysis.get("ela_image")
+            ela_stats = analysis.get("ela_stats") or {}
+    else:
+        ela_image = analysis.get("ela_image")
+        ela_stats = analysis.get("ela_stats") or {}
+
+    image_columns = st.columns(2)
+    with image_columns[0]:
+        if isinstance(original_image, Image.Image):
+            st.image(original_image, caption="Исходное изображение", width="stretch")
+        else:
+            st.caption("Исходное изображение недоступно для предпросмотра.")
+    with image_columns[1]:
+        if isinstance(ela_image, Image.Image):
+            st.image(ela_image, caption="Карта Error Level Analysis", width="stretch")
+        else:
+            st.caption("Карта ELA недоступна.")
+
+    ela_metrics = st.columns(4)
+    with ela_metrics[0]:
+        st.metric("mean_error", _format_number(ela_stats.get("mean_error")))
+    with ela_metrics[1]:
+        st.metric("max_error", _format_number(ela_stats.get("max_error")))
+    with ela_metrics[2]:
+        st.metric("p99_error", _format_number(ela_stats.get("p99_error")))
+    with ela_metrics[3]:
+        st.metric(
+            "high_contrast_ratio",
+            _format_number(ela_stats.get("high_contrast_ratio")),
+        )
+
+    st.markdown("**Шумовой остаток (Noise Residual)**")
+    noise_columns = st.columns([2, 3])
+    with noise_columns[0]:
+        noise_image = analysis.get("noise_image")
+        if isinstance(noise_image, Image.Image):
+            st.image(noise_image, caption="Карта локального шума", width="stretch")
+        else:
+            st.caption("Карта шума недоступна.")
+    with noise_columns[1]:
+        noise_stats = analysis.get("noise_stats") or {}
+        st.dataframe(
+            [
+                {"Показатель": "noise_cv", "Значение": _format_number(noise_stats.get("noise_cv"))},
+                {"Показатель": "max_zscore", "Значение": _format_number(noise_stats.get("max_zscore"))},
+                {
+                    "Показатель": "outlier_block_ratio",
+                    "Значение": _format_number(noise_stats.get("outlier_block_ratio")),
+                },
+                {
+                    "Показатель": "anomalous",
+                    "Значение": "да" if noise_stats.get("anomalous") else "нет",
+                },
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+
+    st.markdown("**JPEG Ghost**")
+    ghost_columns = st.columns([2, 3])
+    with ghost_columns[0]:
+        ghost_image = analysis.get("ghost_image")
+        if isinstance(ghost_image, Image.Image):
+            st.image(ghost_image, caption="Карта JPEG Ghost", width="stretch")
+        else:
+            st.caption("Карта JPEG Ghost недоступна.")
+    with ghost_columns[1]:
+        ghost_stats = analysis.get("ghost_stats") or {}
+        st.dataframe(
+            [
+                {"Показатель": "best_quality", "Значение": str(ghost_stats.get("best_quality") or "н/д")},
+                {"Показатель": "contrast_ratio", "Значение": _format_number(ghost_stats.get("contrast_ratio"))},
+                {"Показатель": "anomaly_score", "Значение": _format_number(ghost_stats.get("anomaly_score"))},
+                {
+                    "Показатель": "anomalous",
+                    "Значение": "да" if ghost_stats.get("anomalous") else "нет",
+                },
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+
+    st.markdown("**Copy-Move (клонирование)**")
+    copy_columns = st.columns([2, 3])
+    with copy_columns[0]:
+        copy_move_image = analysis.get("copy_move_image")
+        if isinstance(copy_move_image, Image.Image):
+            st.image(
+                copy_move_image,
+                caption="Совпадающие области",
+                width="stretch",
+            )
+        else:
+            st.caption("Карта copy-move недоступна.")
+    with copy_columns[1]:
+        copy_move_stats = analysis.get("copy_move_stats") or {}
+        st.dataframe(
+            [
+                {
+                    "Показатель": "matched_pairs",
+                    "Значение": str(copy_move_stats.get("matched_pairs") or 0),
+                },
+                {
+                    "Показатель": "largest_cluster",
+                    "Значение": str(copy_move_stats.get("largest_cluster") or 0),
+                },
+                {
+                    "Показатель": "cluster_count",
+                    "Значение": str(copy_move_stats.get("cluster_count") or 0),
+                },
+                {
+                    "Показатель": "anomalous",
+                    "Значение": "да" if copy_move_stats.get("anomalous") else "нет",
+                },
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+
+    ai_analysis = analysis.get("ai_analysis") or {}
+    st.markdown("**Нейросетевой детектор локальных правок**")
+    trufor = ai_analysis.get("trufor") or {}
+    trufor_columns = st.columns([2, 3])
+    with trufor_columns[0]:
+        heatmap = trufor.get("heatmap_image")
+        if isinstance(heatmap, Image.Image):
+            st.image(
+                heatmap,
+                caption="Тепловая карта локальных правок",
+                width="stretch",
+            )
+        else:
+            st.caption("Тепловая карта локальных правок недоступна.")
+    with trufor_columns[1]:
+        st.dataframe(
+            [
+                {"Показатель": "status", "Значение": str(trufor.get("status") or "—")},
+                {
+                    "Показатель": "tamper_probability",
+                    "Значение": _format_number(trufor.get("tamper_probability")),
+                },
+                {
+                    "Показатель": "edited_area_ratio",
+                    "Значение": _format_number(trufor.get("edited_area_ratio")),
+                },
+                {
+                    "Показатель": "suspicious_regions",
+                    "Значение": str(len(trufor.get("suspicious_regions") or [])),
+                },
+                {
+                    "Показатель": "duration_sec",
+                    "Значение": _format_number(trufor.get("duration_sec"), 2),
+                },
+                {"Показатель": "error", "Значение": str(trufor.get("error") or "—")},
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+
+    st.markdown("**Классификатор ИИ-генерации**")
+    ai_generated = ai_analysis.get("ai_generated") or {}
+    st.dataframe(
+        [
+            {"Показатель": "status", "Значение": str(ai_generated.get("status") or "—")},
+            {
+                "Показатель": "ai_generated_probability",
+                "Значение": _format_number(ai_generated.get("ai_generated_probability")),
+            },
+            {
+                "Показатель": "human_probability",
+                "Значение": _format_number(ai_generated.get("human_probability")),
+            },
+            {
+                "Показатель": "predicted_label",
+                "Значение": str(ai_generated.get("predicted_label") or "—"),
+            },
+            {"Показатель": "error", "Значение": str(ai_generated.get("error") or "—")},
+        ],
+        hide_index=True,
+        width="stretch",
+    )
+
+    st.markdown("**EXIF-миниатюра**")
+    metadata = analysis.get("metadata") or {}
+    thumbnail = metadata.get("thumbnail_check") or {}
+    if thumbnail.get("has_thumbnail"):
+        thumbnail_columns = st.columns(2)
+        with thumbnail_columns[0]:
+            if isinstance(original_image, Image.Image):
+                st.image(
+                    original_image,
+                    caption="Основное изображение",
+                    width="stretch",
+                )
+            else:
+                st.caption("Основное изображение недоступно.")
+        with thumbnail_columns[1]:
+            thumbnail_image = thumbnail.get("thumbnail_image")
+            if isinstance(thumbnail_image, Image.Image):
+                st.image(
+                    thumbnail_image,
+                    caption="Встроенная EXIF-миниатюра",
+                    width="stretch",
+                )
+            else:
+                st.caption("Миниатюра недоступна.")
+        st.metric(
+            "Сходство миниатюры",
+            _format_number(thumbnail.get("similarity")),
+        )
+        if thumbnail.get("mismatch"):
+            st.warning("Миниатюра не совпадает с основной картинкой.")
+    else:
+        st.caption("Встроенная EXIF-миниатюра отсутствует.")
+
+    st.write("")
+    st.markdown("### Глубокие метаданные")
+    _render_image_metadata_tables(analysis)
+
+    st.markdown(
+        '<div class="note-box">'
+        "<b>Ограничения методов.</b> "
+        "ELA, шум, JPEG Ghost и copy-move показывают статистические "
+        "аномалии и не являются доказательством подделки. Результаты "
+        "нейросетевых детекторов (детектор локальных правок и классификатор "
+        "ИИ-генерации) носят вероятностный "
+        "характер. Оценивайте их вместе с EXIF/XMP, источником файла и "
+        "другими данными."
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _render_tab_image_forensics(kind: str, analysis: dict, data: bytes) -> None:
+    """Вкладка 4: криминалистика отдельного изображения или картинок из PDF."""
+    st.subheader("Криминалистика изображений и ИИ-карты")
+
+    if kind == "image":
+        _render_image_dashboard(data, analysis)
+        return
+
+    if kind != "pdf":
+        st.info(
+            "Вкладка работает для изображений и PDF-документов. "
+            "Для данного типа файла визуальный анализ недоступен."
+        )
+        return
+
+    deep = analysis.get("deep_analysis") or {}
+    embedded_images = list(deep.get("embedded_images") or [])
+    if not embedded_images:
+        st.info(
+            "В PDF не найдено извлекаемых изображений или страниц-сканов. "
+            "Проверьте вкладку «Анализ PDF (ревизии, XMP, структура)»."
+        )
+        return
+
+    options: dict[str, dict] = {}
+    for index, item in enumerate(embedded_images, start=1):
+        if not isinstance(item, dict):
+            continue
+        label = (
+            f"{item.get('id') or index}: {item.get('filename') or 'изображение'} "
+            f"(стр. {item.get('page')}, {item.get('source')}, "
+            f"риск {item.get('risk_score')})"
+        )
+        options[label] = item
+
+    if not options:
+        st.info("Извлечённые изображения не содержат пригодных данных анализа.")
+        return
+
+    selected_label = st.selectbox(
+        "Выберите встроенное изображение или страницу-скан",
+        list(options.keys()),
+        key="pdf_embedded_image_select",
+    )
+    selected = options[selected_label]
+
+    image_analysis = selected.get("analysis") or {}
+    if "error" in image_analysis and "image_info" not in image_analysis:
+        st.error(
+            "Анализ этого изображения не выполнен: "
+            f"{image_analysis.get('error')}"
+        )
+        return
+
+    image_bytes = _embedded_image_bytes(data, selected)
+    if image_bytes is None:
+        st.warning(
+            "Не удалось повторно извлечь байты изображения. "
+            "Показаны заранее рассчитанные карты без интерактивных ползунков."
+        )
+    _render_image_dashboard(image_bytes, image_analysis, label=selected_label)
 
 
 def _render_failure_screen(
@@ -1299,7 +2398,7 @@ def main() -> None:
         initial_sidebar_state="expanded",
     )
     _inject_css()
-    filename, data, load_error = _render_sidebar()
+    filename, data, load_error, settings = _render_sidebar()
     _render_header()
 
     if load_error:
@@ -1309,13 +2408,17 @@ def main() -> None:
     if filename is None or data is None:
         st.info(
             "Выберите файл в боковой панели: демонстрационный пример или "
-            "собственный документ. Поддерживаются PDF, JPEG и PNG."
+            "собственный документ. Поддерживаются PDF, JPEG, PNG, WebP и TIFF."
         )
         return
 
     hashes = compute_hashes(data)
     type_info = detect_file_type(data, filename)
-    kind, analysis, assessment, analysis_error = _analyze_file(data, filename)
+    kind, analysis, assessment, analysis_error = _analyze_file(
+        data,
+        filename,
+        run_ai=bool(settings.get("run_ai_detector")),
+    )
 
     if analysis_error or analysis is None or assessment is None:
         _render_failure_screen(
@@ -1328,30 +2431,42 @@ def main() -> None:
 
     level = str(getattr(assessment, "verdict_level", "low"))
     score = int(getattr(assessment, "score", 0))
+    sha256 = str((analysis.get("hashes") or {}).get("sha256") or "")
 
     _render_status(level, score)
     _render_metrics(kind, type_info, analysis, assessment)
     st.write("")
     _render_hash_block(str(hashes.get("sha256") or ""))
 
+    llm_result = _latest_llm_result(sha256)
+
     st.write("")
-    tab_conclusion, tab_revisions, tab_image, tab_technical = st.tabs(
+    (
+        tab_conclusion,
+        tab_ai,
+        tab_pdf,
+        tab_image,
+        tab_technical,
+    ) = st.tabs(
         [
             "Экспертное заключение",
-            "Анализ ревизий PDF",
-            "Криминалистика изображений (ELA / EXIF)",
-            "Технические метаданные и хеш-суммы",
+            "Полный ИИ-анализ",
+            "Анализ PDF (ревизии, XMP, структура)",
+            "Криминалистика изображений и ИИ-карты",
+            "Технические метаданные и JSON",
         ]
     )
 
     with tab_conclusion:
-        _render_tab_conclusion(analysis, assessment)
-    with tab_revisions:
-        _render_tab_revisions(kind, analysis)
+        _render_tab_conclusion(analysis, assessment, llm_result)
+    with tab_ai:
+        _render_tab_ai(kind, analysis, assessment, sha256, settings)
+    with tab_pdf:
+        _render_tab_pdf_analysis(kind, analysis)
     with tab_image:
-        _render_tab_image(data, kind, analysis)
+        _render_tab_image_forensics(kind, analysis, data)
     with tab_technical:
-        _render_tab_technical(kind, analysis, assessment, filename)
+        _render_tab_technical(kind, analysis, assessment, filename, llm_result)
 
 
 if __name__ == "__main__":

@@ -53,6 +53,14 @@ _SUSPICIOUS_EDITORS: tuple[str, ...] = (
     "Photoshop",
     "GIMP",
     "Corel",
+    "PDFescape",
+    "Soda PDF",
+    "PDFelement",
+    "WPS",
+    "Inkscape",
+    "Illustrator",
+    "Figma",
+    "Photopea",
 )
 
 # Метаданные, которые нужно сохранить для каждой ревизии.
@@ -435,11 +443,21 @@ def _font_subset_drift(revisions: list[dict]) -> list[str]:
     return problems
 
 
-def analyze_pdf(data: bytes, filename: str = "document.pdf") -> dict:
+def analyze_pdf(
+    data: bytes,
+    filename: str = "document.pdf",
+    *,
+    deep: bool = True,
+    run_ai: bool = False,
+) -> dict:
     """Выполнить полный криминалистический анализ PDF.
 
     Возвращает метаданные файла, список ревизий и словарь индикаторов,
     которые затем используются модулем оценки риска.
+
+    При ``deep=True`` дополнительно выполняется углублённый анализ
+    (:mod:`fakecheck.pdf_deep`). Ошибки глубокого разбора не влияют на
+    базовый результат: в ``deep_analysis`` в этом случае будет ``None``.
     """
     hashes = compute_hashes(data)
     file_type = detect_file_type(data, filename)
@@ -460,7 +478,59 @@ def analyze_pdf(data: bytes, filename: str = "document.pdf") -> dict:
         "trailing_bytes_anomaly": trailing_bytes > 16,
     }
 
-    return {
+    deep_analysis: dict | None = None
+    if deep:
+        # Значения по умолчанию гарантируют наличие новых ключей даже на
+        # повреждённых PDF, где глубокий анализ недоступен.
+        indicators.update(
+            {
+                "xmp_info_mismatch": [],
+                "xmp_edit_history": False,
+                "whiteout_overlays": [],
+                "post_signature_modification": False,
+                "suspicious_annotations": [],
+                "active_security_elements": {},
+                "embedded_image_tampering": False,
+            }
+        )
+        try:
+            from .pdf_deep import analyze_pdf_deep
+
+            deep_analysis = analyze_pdf_deep(data, filename, run_ai=run_ai)
+        except Exception:
+            # Повреждённый или нестандартный PDF не должен ломать базовый
+            # анализ и обратную совместимость.
+            deep_analysis = None
+
+        if deep_analysis is not None:
+            indicators["xmp_info_mismatch"] = deep_analysis.get("xmp_info_mismatch") or []
+            indicators["xmp_edit_history"] = bool(
+                deep_analysis.get("xmp_edit_history", False)
+            )
+            indicators["whiteout_overlays"] = (
+                deep_analysis.get("whiteout_overlays") or []
+            )
+            indicators["post_signature_modification"] = bool(
+                deep_analysis.get("post_signature_modification", False)
+            )
+            indicators["suspicious_annotations"] = (
+                deep_analysis.get("annotations") or []
+            )
+            indicators["active_security_elements"] = {
+                key: value
+                for key, value in (
+                    deep_analysis.get("active_elements") or {}
+                ).items()
+                if value
+            }
+            embedded_summary = (
+                deep_analysis.get("embedded_tampering_summary") or {}
+            )
+            indicators["embedded_image_tampering"] = bool(
+                embedded_summary.get("tampered_count", 0)
+            )
+
+    result = {
         "filename": filename,
         "hashes": hashes,
         "file_type": file_type,
@@ -469,3 +539,6 @@ def analyze_pdf(data: bytes, filename: str = "document.pdf") -> dict:
         "revisions": revisions,
         "indicators": indicators,
     }
+    if deep:
+        result["deep_analysis"] = deep_analysis
+    return result

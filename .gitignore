@@ -5,3 +5,9 @@ __pycache__/
 *.log
 tunnel.log
 .DS_Store
+
+weights/
+*.pth
+*.pth.tar
+*.onnx
+.cache/
